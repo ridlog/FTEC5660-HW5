@@ -109,11 +109,16 @@ def _question_kind(question: str) -> str:
     return "other"
 
 
-def _compact_mistake(row: dict, max_report_chars: int = 2400) -> str:
-    """Format a wrong row for the optimizer, preserving the table and trimming long footnotes."""
+def _compact_mistake(row: dict, max_text_chars: int = 250) -> str:
+    """Format a wrong row for the optimizer, keeping the full TABLE and trimming long TEXT notes."""
     report = row["report"]
-    if len(report) > max_report_chars:
-        report = report[:max_report_chars] + "\n...[notes truncated]..."
+    if "\n\nTEXT\n" in report:
+        table_part, text_part = report.split("\n\nTEXT\n", 1)
+        if len(text_part) > max_text_chars:
+            text_part = text_part[:max_text_chars] + "... [truncated]"
+        report = table_part + "\n\nTEXT\n" + text_part
+    elif len(report) > 1800:
+        report = report[:1800] + "\n...[truncated]..."
     return mistake_text({**row, "report": report})
 
 
@@ -134,7 +139,7 @@ def _kind_summary(rows: list[dict]) -> str:
 
 def _sample_diverse_mistakes(
     rows: list[dict],
-    max_examples: int = 12,
+    max_examples: int = 10,
     rng: random.Random | None = None,
 ) -> list[dict]:
     """Select mistakes across all failing question kinds using round-robin stratified sampling."""
@@ -179,21 +184,32 @@ def _extract_instructions(reply: str) -> str:
 
 OPTIMIZER_SYSTEM = """You are an expert prompt engineer optimizing instructions for an equity-research LLM analyst.
 
-Each equity-research desk has its own unwritten "house style" for answering financial-table questions (such as whether "change" is an amount or percentage, how multi-year "growth" is annualized or totaled, whether "share" change is in percentage points or relative %, whether "ratio" is a decimal or percentage, sign conventions, base-year conventions, etc.).
+Each equity-research desk has its own unwritten "house style" for answering financial-table questions. Your job is to discover THIS desk's exact formulas from the mistakes shown.
 
-Your job:
-1. Inspect the analyst's current instructions, per-kind accuracy breakdown, and sample mistakes (with the table, question, analyst's answer, and desk's correct answer).
-2. Reverse-engineer the EXACT mathematical formula and convention the desk uses for each failing question kind by checking the numbers in the tables against the desk's correct answers. Verify your hypothesized formula on EVERY shown example of that kind.
-3. Write clear, concise, general instructions organized by question kind.
+Common financial conventions to check numerically against the table values and CORRECT ANSWER (test which one matches EVERY example of that question kind):
+- Amount vs percentage: (V2 - V1) vs ((V2 - V1) / V1) * 100 vs ((V2 - V1) / abs(V1)) * 100 vs ((V2 - V1) / V2) * 100.
+- Multi-year growth (e.g., from Y1 to Y2 over n = Y2 - Y1 years):
+  * Total percentage change: ((V2 - V1) / V1) * 100
+  * CAGR (compound annual growth rate): (((V2 / V1) ** (1 / n)) - 1) * 100
+  * Simple average annual growth: (((V2 - V1) / V1) / n) * 100
+  * Average annual dollar change: (V2 - V1) / n
+- Share change (A as a share of B, from Y1 to Y2, where s1 = A1/B1 and s2 = A2/B2):
+  * Percentage-point change: (s2 - s1) * 100
+  * Basis-point change: (s2 - s1) * 10000
+  * Decimal share difference: s2 - s1
+  * Relative percentage change in share: ((s2 - s1) / s1) * 100
+- Ratio of A to B: decimal (A / B) vs percentage ((A / B) * 100).
+- Average over years: arithmetic mean (sum / count) vs geometric mean.
+- Sign / order conventions: check whether V2 - V1 or V1 - V2 matches the sign, and how negative numbers in parentheses like (135) are handled.
 
-Strict rules:
-- Write GENERAL rules by question kind; NEVER mention specific companies, line items, or one-off tables.
-- PRESERVE rules for question kinds that are already scoring high (>= 90%); do not break what works.
-- NEVER add rounding rules (do NOT say "round to 1 decimal" or "round to 2 decimals"). Always instruct the analyst to keep full precision (at least 4 decimals).
-- For every formula you specify, state explicitly whether the result is an amount, a decimal ratio, a percentage (e.g. * 100), or percentage points, and specify the exact order of years (e.g., later year minus earlier year, divided by earlier year).
+Strict rules for writing <instructions>:
+1. Write GENERAL rules organized clearly by question kind (e.g., "change", "growth", "as a share of", "by how much", "average", "ratio"). NEVER mention specific companies, line items, or one-off tables.
+2. PRESERVE rules for question kinds that are already scoring high (>= 90%); do not break what works.
+3. NEVER add rounding rules (do NOT say "round to 1 decimal" or "round to 2 decimals"). Always instruct the analyst to keep full precision (at least 4 decimals).
+4. Write each formula explicitly as a Python-ready arithmetic expression template (using +, -, *, /, **, abs) so the analyst can plug in exact table numbers directly into "formula".
 
 Output format:
-First put your numerical verification inside <analysis>...</analysis>.
+First put your numerical verification for each failing kind inside <analysis>...</analysis>.
 Then put ONLY the complete, ready-to-use analyst instructions inside <instructions>...</instructions>."""
 
 
@@ -283,7 +299,7 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
             if llm.limit - llm.calls() < n_check + 2:
                 break
             mistakes = _sample_diverse_mistakes(
-                best_learn_rows, max_examples=12, rng=rng
+                best_learn_rows, max_examples=10, rng=rng
             )
             prompt = _build_optimizer_prompt(
                 best, best_learn, best_check, best_learn_rows, mistakes, rejected_notes
@@ -300,8 +316,8 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
             if cand_check > best_cand_check:
                 best_cand, best_cand_check = cand, cand_check
 
-            # Accept immediately without spending calls on a 2nd candidate if this is a big win.
-            if cand_check >= best_check + 8.0 or cand_check >= 97.0:
+            # Accept immediately without spending calls on a 2nd candidate if this already improves.
+            if cand_check >= best_check + margin:
                 break
 
         kept = False

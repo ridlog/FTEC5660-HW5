@@ -117,15 +117,16 @@ flowchart TD
     A["Start: INITIAL_INSTRUCTIONS (desk-agnostic)"] --> B["Round 0: Score on check.json (100) & learn.json (80)"]
     B --> C{"Converged (check >= 99% or 0 learn errors) or low call budget?"}
     C -- Yes --> Z["Return best instructions & history"]
-    C -- No --> D["Stratified round-robin sampling: up to 12 mistakes across all failing question kinds"]
-    D --> E["Optimizer LLM (llm_creative, temp=0.8): per-kind accuracy + mistakes + rejected notes"]
+    C -- No --> D["Stratified round-robin sampling: up to 10 mistakes across failing kinds (full TABLE, trimmed TEXT)"]
+    D --> E["Optimizer LLM (llm_creative, temp=0.8): per-kind accuracy + mistakes + formula checklist + rejected notes"]
     E --> F["Parse <instructions>...</instructions> candidate"]
     F --> G["Score candidate on check.json using PAL answer() (formula -> calc())"]
-    G --> H{"Big win (+8% or >=97%) or budget low?"}
-    H -- No --> I["Try 2nd candidate with fresh mistake sample & score on check.json"]
-    H -- Yes --> J{"Best candidate >= best_check + margin? (1.5% if <90%, else 0.5%)"}
-    I --> J
-    J -- Yes --> K["Keep new best; re-score on learn.json if more rounds remain"]
+    G --> H{"Candidate >= best_check + margin? (1.5% if <90%, else 0.5%)"}
+    H -- No --> I{"Budget allows 2nd candidate?"}
+    I -- Yes --> D2["Try 2nd candidate with fresh mistake sample & score on check.json"] --> J{"Best candidate >= best_check + margin?"}
+    I -- No --> J
+    H -- Yes --> K["Keep new best; re-score on learn.json if more rounds remain"]
+    J -- Yes --> K
     J -- No --> L["Reject candidate; record regression note; increment no-improve streak"]
     K --> M{"Round < max_rounds (5) and no-improve streak < 2?"}
     L --> M
@@ -133,30 +134,74 @@ flowchart TD
     M -- No --> Z
 ```
 
-Our self-improving loop (`improve()` in `hw5.py`) starts from a desk-agnostic `INITIAL_INSTRUCTIONS` and evaluates it on both `check.json` and `learn.json` (Round 0). In each round (up to 5 rounds), it computes an accuracy breakdown by question kind (`change`, `growth`, `share`, `by_how_much`, `average`, `ratio`, `other`) and uses round-robin stratified sampling to select up to 12 mistakes spread across all failing kinds (trimming overly long footnote text while preserving the full table). The optimizer prompt feeds `llm_creative` (temperature 0.8) the current instructions, per-kind accuracy summary, sampled mistakes, and any prior rejected-attempt notes, asking it to first verify exact formulas numerically in `<analysis>` and then emit clean, general rules in `<instructions>` without rounding rules or company-specific rules. To guard against bad rewrites and 1-question noise, we evaluate candidates on `check.json`, optionally sample a second candidate if the first does not yield a large gain (`+8%` or `>= 97%`) and call budget allows, and keep a candidate only if it beats `best_check` by a safety margin (`1.5%` below 90%, `0.5%` at or above 90%). The loop stops early if `best_check >= 99%`, if there are zero `learn` mistakes, if two consecutive rounds fail to improve, or if the remaining call budget approaches `MAX_CALLS` (1,500). Finally, `answer()` uses Program-Aided Language (PAL) answering in a single LLM call: it asks the analyst for JSON containing both an exact Python arithmetic `"formula"` and a fallback `"answer"`, evaluates `"formula"` with the provided `calc()` to eliminate arithmetic slips, and falls back to `to_float()` only if needed.
+Our self-improving loop (`improve()` in `hw5.py`) starts from a desk-agnostic `INITIAL_INSTRUCTIONS` and evaluates it on `check.json` and `learn.json` (Round 0). In each round (up to 5 rounds), it computes accuracy by question kind (`change`, `growth`, `share`, `by_how_much`, `average`, `ratio`, `other`) and uses round-robin stratified sampling to select up to 10 mistakes spread across all failing kinds, preserving the full `TABLE` while trimming long `TEXT` footnotes to 250 characters so the optimizer focuses on the numbers. The optimizer prompt gives `llm_creative` (temperature 0.8) the current instructions, per-kind accuracy breakdown, sampled mistakes, a desk-agnostic checklist of standard financial formula candidates (amount vs percentage, total growth vs CAGR vs simple annual average, percentage points vs basis points vs relative share change, etc.), and any prior rejected-attempt notes; it asks the optimizer to verify formulas numerically in `<analysis>` and emit clean, general rules in `<instructions>` without rounding rules or company-specific rules. Each candidate is evaluated on `check.json`, accepted immediately if it beats `best_check` by a safety margin (`1.5%` below 90%, `0.5%` at or above 90%)—otherwise a second candidate is tried with a fresh mistake sample if budget allows. The loop stops early if `best_check >= 99%`, if there are zero `learn` mistakes, if two consecutive rounds fail to improve, or if remaining calls approach `MAX_CALLS` (1,500). Finally, `answer()` uses single-call Program-Aided Language (PAL) answering: it requests JSON with both an exact Python arithmetic `"formula"` and a fallback `"answer"`, evaluates `"formula"` with `calc()` to prevent arithmetic slips, and falls back to `to_float()` only when needed.
 
 #### 2. Check Score per Round & Test Score
 
-> **Pending live run:** Fill in your OpenRouter API key in `.env` (`DEEPSEEK_API_KEY=...`) and run `python3 hw5.py --desk public_desk`, then paste the resulting scores from `history.csv` and `results.csv` below and commit `best_instructions.txt` and `history.csv`.
+```mermaid
+xychart-beta
+    title "Check Score per Round (public_desk / history.csv)"
+    x-axis ["Round 0", "Round 1", "Round 2", "Round 3", "Round 4", "Round 5"]
+    y-axis "Accuracy (%)" 40 --> 100
+    bar [51.0, 79.0, 89.0, 96.0, 95.0, 76.0]
+    line [51.0, 79.0, 89.0, 96.0, 96.0, 96.0]
+```
+*(Bars = candidate `check_score` per round; line = `best_check_score` kept so far.)*
 
 | Round | Learn Score (%) | Candidate Check Score (%) | Best Check Score (%) | Kept |
-| --- | --- | --- | --- | --- |
-| 0 (baseline) | _TBD_ | _TBD_ | _TBD_ | True |
-| 1 | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| 2 | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| ... | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| --- | ---: | ---: | ---: | :---: |
+| 0 (baseline) | 55.00 | 51.00 | 51.00 | True |
+| 1 | 81.25 | 79.00 | 79.00 | True |
+| 2 | 82.50 | 89.00 | 89.00 | True |
+| 3 | 88.75 | 96.00 | 96.00 | True |
+| 4 | 88.75 | 95.00 | 96.00 | False |
+| 5 | 88.75 | 76.00 | 96.00 | False |
 
-- **Final `test.json` score:** _TBD_ (`/100`, _TBD_%)
+- **Loop efficiency:** 1,127 model calls (within the 1,500 limit), 981,841 input / 55,764 output tokens, 11.5 minutes total; stopped early after 2 consecutive non-improving rounds (Rounds 4 and 5, where Round 5's candidate regressed to 76.0% and was safely rejected).
+- **Final `test.json` score:** **81 / 100 (81.0%)**
+  - Per-kind breakdown on `test.json`: `ratio` 11/11 (100.0%), `share` 19/20 (95.0%), `by_how_much` 14/15 (93.3%), `average` 9/10 (90.0%), `change` 16/24 (66.7%), `growth` 12/20 (60.0%).
 
 #### 3. Analysis of Learned Instructions (`best_instructions.txt`)
 
-- **Rules discovered:** _TBD after running `python3 hw5.py --desk public_desk` and inspecting `best_instructions.txt`._
-- **Potential imperfections (formula / sign / rounding):** _TBD after inspecting `best_instructions.txt`._
+The final kept instructions (from Round 3, `check = 96.0%`) successfully discovered Harbour Equity Research's house style across all six question kinds without any rounding rules:
+
+```text
+Formulas by question kind:
+1. "change" questions (difference between two years):
+   formula = ((V2 - V1) / V1) * 100
+2. "growth" questions (multi-year development):
+   For n = Y2-Y1 years:
+   formula = (((V2 / V1) ** (1 / n)) - 1) * 100
+3. "share" questions (A as share of B):
+   For share change from Y1 to Y2:
+   s1 = A1 / B1
+   s2 = A2 / B2
+   formula = (s2 - s1) * 100
+4. "average" questions:
+   formula = arithmetic mean (sum values / count)
+5. "by_how_much" questions:
+   formula = V1 - V2
+6. "ratio" questions:
+   formula = A / B
+```
+
+- **What the loop found accurately:**
+  - `change`: percentage change `((V2 - V1) / V1) * 100` (not raw dollar difference).
+  - `growth`: multi-year **CAGR** `(((V2 / V1) ** (1 / n)) - 1) * 100` where `n = Y2 - Y1` (not total growth).
+  - `share`: **percentage-point** change `(s2 - s1) * 100` (not relative percentage change or decimal difference).
+  - `average`: simple arithmetic mean, and `ratio`: decimal ratio `A / B` (not percentage).
+  - No harmful rounding rules were introduced; full precision was preserved.
+- **Slightly wrong / imprecise rules:**
+  1. **Sign convention in `by_how_much` (`formula = V1 - V2`)**: The desk asks both *"By how much did X increase..."* (positive `V2 - V1`) and *"By how much did X decrease..."* (positive `V1 - V2`, i.e., `abs(V2 - V1)`). Writing `V1 - V2` without defining `V1` (earlier year) vs `V2` (later year) or distinguishing increase vs decrease is slightly wrong and caused a sign flip on `T024`.
+  2. **Terse variable definitions**: `V1`/`V2` are not explicitly defined as `V1 = earlier year, V2 = later year`, and the `change` / `growth` rules do not explicitly warn against falling back to raw differences or total percentage growth. Because the rules are very terse, the analyst occasionally reverted to its default behavior (raw difference on `change`, total % growth on `growth`) on `test.json`, explaining the gap between `check.json` (96.0%) and `test.json` (81.0%).
 
 #### 4. One Remaining Mistake on `test.json`
 
-- **Question ID & details:** _TBD after inspecting `results.csv`._
-- **Root cause:** _TBD._
+- **Example (`T011` — `growth` question):**
+  - **Question:** *"What was the growth in United States from 2017 to 2019?"*
+  - **Table values:** United States revenue was `$198,250` in 2017 and `$292,980` in 2019 (`n = 2` years).
+  - **Analyst answer:** `47.7831` vs **Desk's correct answer:** `21.5661`.
+  - **Why:** Instead of applying the learned 2-year CAGR formula `(((292980 / 198250) ** (1 / 2)) - 1) * 100 = 21.5661`, the analyst fell back to total percentage change `((292980 - 198250) / 198250) * 100 = 47.7831`. (A second clear example is `T024`, *"By how much did Net income decrease from 2018 to 2019?"*, where the analyst answered `-93149.0` instead of `93149.0` due to the imprecise `V1 - V2` sign rule in item 5.)
 
 ---
 
